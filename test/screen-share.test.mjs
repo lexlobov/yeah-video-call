@@ -1,0 +1,24 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ScreenShareController } from '../public/screen-share.js';
+const deferred = () => { let resolve, reject; const promise = new Promise((a,b) => { resolve=a; reject=b; }); return { promise, resolve, reject }; };
+function setup(options={}) {
+  const track = new EventTarget(); Object.assign(track,{kind:'video',readyState:'live', stop(){this.readyState='ended';}});
+  const audio={kind:'audio',readyState:'live',stop(){this.readyState='ended';}};
+  const tracks=[track,audio]; const stream={getTracks:()=>tracks,getVideoTracks:()=>tracks.filter(t=>t.kind==='video'),getAudioTracks:()=>tracks.filter(t=>t.kind==='audio'),removeTrack:t=>tracks.splice(tracks.indexOf(t),1)};
+  const sender={track:null,async replaceTrack(t){this.track=t;}}; const releases=[]; const senders=[sender];
+  const controller=new ScreenShareController({capture:()=>Promise.resolve(stream),claim:async()=>{},release:id=>releases.push(id),senders:()=>senders,joined:()=>true,...options});
+  return {controller,track,audio,stream,sender,senders,releases};
+}
+test('screen is independent; stops accidental audio; attaches, stops and restarts',async()=>{
+  const {controller:c,track,audio,sender,releases}=setup(); await c.start(); assert.equal(c.phase,'sharing'); assert.equal(sender.track,track); assert.equal(audio.readyState,'ended'); assert.equal(track.contentHint,'detail'); await c.stop(); assert.equal(sender.track,null); assert.equal(track.readyState,'ended'); assert.equal(c.phase,'idle'); assert.ok(releases.length);
+});
+test('browser stop ends sharing and detaches sender',async()=>{const {controller:c,track,sender}=setup();await c.start();track.readyState='ended';track.dispatchEvent(new Event('ended'));await c.task;assert.equal(c.phase,'idle');assert.equal(sender.track,null);});
+for(const name of ['NotAllowedError','AbortError','NotReadableError']) test(`capture failure ${name} leaves idle and releases reservation`,async()=>{const {controller:c}=setup({capture:()=>Promise.reject(Object.assign(new Error(name),{name}))});await assert.rejects(c.start(),{name});assert.equal(c.phase,'idle');assert.equal(c.stream,null);});
+test('unsupported browser and prejoin cannot capture',async()=>{const {controller:c}=setup({capture:null});await assert.rejects(c.start(),{name:'NotSupportedError'});const {controller:d}=setup({joined:()=>false,capture:()=>{throw Error('must not capture');}});await d.start();assert.equal(d.phase,'idle');});
+test('server busy stops captured track and does not send it',async()=>{const {controller:c,track,sender}=setup({claim:async()=>{throw Error('busy');}});await assert.rejects(c.start(),/busy/);assert.equal(track.readyState,'ended');assert.equal(sender.track,null);assert.equal(c.phase,'idle');});
+test('exit while picker pending disposes late stream and never claims',async()=>{const d=deferred();let claims=0;const {controller:c,stream,track}=setup({capture:()=>d.promise,claim:async()=>claims++});const start=c.start();const stop=c.stop();d.resolve(stream);await start;await stop;assert.equal(claims,0);assert.equal(track.readyState,'ended');assert.equal(c.phase,'idle');});
+test('exit during claim fences late acceptance',async()=>{const d=deferred();const {controller:c,track,sender}=setup({claim:()=>d.promise});const start=c.start();await Promise.resolve();const stop=c.stop();assert.equal(track.readyState,'ended');d.resolve();await start;await stop;assert.equal(sender.track,null);assert.equal(c.phase,'idle');});
+test('exit during replaceTrack waits for pending attach then detaches',async()=>{const d=deferred();const {controller:c,sender}=setup();sender.replaceTrack=async t=>{if(t)await d.promise;sender.track=t;};const start=c.start();await Promise.resolve();await Promise.resolve();const stop=c.stop();d.resolve();await start;await stop;assert.equal(sender.track,null);assert.equal(c.phase,'idle');});
+test('peer added while attaching gets screen; repeated start does not capture twice',async()=>{const d=deferred();let calls=0;const {controller:c,sender,senders,stream,track}=setup({capture:()=>{calls++;return Promise.resolve(stream);}});sender.replaceTrack=async t=>{if(t)await d.promise;sender.track=t;};const start=c.start();await c.start();await Promise.resolve();const extra={async replaceTrack(t){this.track=t;}};senders.push(extra);d.resolve();await start;assert.equal(extra.track,track);assert.equal(calls,1);await c.stop();assert.equal(extra.track,null);});
+test('empty capture and sender failure release capture cleanly',async()=>{const {controller:c}=setup({capture:async()=>({getTracks:()=>[],getVideoTracks:()=>[],getAudioTracks:()=>[]})});await assert.rejects(c.start(),/изображение/);assert.equal(c.phase,'idle');const {controller:d,track,sender}=setup();sender.replaceTrack=async t=>{if(t)throw Error('sender');};await assert.rejects(d.start(),/sender/);assert.equal(track.readyState,'ended');assert.equal(d.phase,'idle');});

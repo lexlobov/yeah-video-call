@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew Yeah IP certificate
+After=network-online.target yeah-acme.service haproxy.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/yeah-certbot/bin/certbot renew --quiet
